@@ -6,6 +6,7 @@ from functools import lru_cache
 from pathlib import Path
 import re
 
+from ml.fusion import clean_stars, star_class
 from ml.preprocess import clean_text, has_emoji
 
 try:                                   # лемматизация нужна, чтобы "доставка/доставку/доставки" считались одним словом
@@ -19,6 +20,9 @@ TITLES = {"positive": "позитивных", "neutral": "нейтральных
 MAX_REVIEWS = 5000
 TEXT_COLUMNS = {"text", "review", "reviews", "comment", "comments",
                 "отзыв", "отзывы", "текст", "комментарий", "комментарии"}
+
+RATING_COLUMNS = {"rating", "ratings", "stars", "star", "score", "оценка", "оценки", "рейтинг",
+                  "звезды", "звёзды", "звезд", "звёзд"}
 
 STOPWORDS = set("""
 и в во не что он на я с со как а то все она так его но да ты к у же вы за бы по только ее мне было вот от меня еще нет о из ему
@@ -43,7 +47,8 @@ def _decode(raw: bytes) -> str:
     raise ValueError("Не удалось определить кодировку файла (нужен UTF-8 или Windows-1251)")
 
 
-def load_reviews_csv(path) -> list[str]:
+def _read_csv(path):
+    """Возвращает (тексты, оценки или None)."""
     text = _decode(Path(path).read_bytes())
     if not text.strip():
         raise ValueError("Файл пустой")
@@ -57,20 +62,35 @@ def load_reviews_csv(path) -> list[str]:
 
     header = [c.strip().lower() for c in rows[0]]
     idx = next((i for i, c in enumerate(header) if c in TEXT_COLUMNS), None)
+    has_header = True
     if idx is not None:                                   # нашли колонку по названию
         data = rows[1:]
     elif len(rows[0]) == 1:                               # одна колонка без заголовка
-        idx, data = 0, rows
+        idx, data, has_header = 0, rows, False
     else:                                                 # берём колонку с самым длинным текстом
         data = rows[1:]
         width = max(len(r) for r in data) if data else 0
         avg = [sum(len(r[i]) for r in data[:50] if len(r) > i) for i in range(width)]
         idx = avg.index(max(avg)) if avg else 0
 
-    texts = [r[idx].strip() for r in data if len(r) > idx and r[idx].strip()]
+    r_idx = next((i for i, c in enumerate(header) if c in RATING_COLUMNS and i != idx), None) \
+        if has_header else None                           # колонка со звёздами, если есть
+
+    texts, ratings = [], []
+    for r in data:
+        if len(r) > idx and r[idx].strip():
+            texts.append(r[idx].strip())
+            ratings.append(clean_stars(r[r_idx]) if r_idx is not None and len(r) > r_idx else None)
     if not texts:
         raise ValueError("В файле не нашлось текстов отзывов")
-    return texts[:MAX_REVIEWS]
+    texts, ratings = texts[:MAX_REVIEWS], ratings[:MAX_REVIEWS]
+    if all(x is None for x in ratings):
+        ratings = None
+    return texts, ratings
+
+
+def load_reviews_csv(path) -> list[str]:
+    return _read_csv(path)[0]
 
 
 def load_reviews_txt(path) -> list[str]:
@@ -89,6 +109,13 @@ def load_reviews(path) -> list[str]:
     if suffix == ".txt":
         return load_reviews_txt(path)
     raise ValueError("Поддерживаются только файлы .csv и .txt")
+
+
+def load_reviews_with_ratings(path):
+    """(тексты, оценки или None). Колонку со звёздами ищем по названию: rating, оценка, звёзды, stars..."""
+    if Path(path).suffix.lower() == ".csv":
+        return _read_csv(path)
+    return load_reviews(path), None
 
 
 # ---------------------------------------------------------------- темы и частые фразы
@@ -154,12 +181,50 @@ def frequent_comments(texts: list[str], top_n: int = 3, min_count: int = 2) -> l
 
 
 # ---------------------------------------------------------------- главный расчёт
-def analyze(texts: list[str], preds: list[tuple[str, float]] | None = None) -> dict:
+def _stars_info(texts, ratings, text_preds, final_preds, fusion_used):
+    """Сводка по звёздам и по расхождениям «звёзды против текста»."""
+    valid = [(i, clean_stars(r)) for i, r in enumerate(ratings) if clean_stars(r) is not None]
+    if not valid:
+        return None
+    mism = []
+    for i, s in valid:
+        sc, tc = star_class(s), text_preds[i][0]
+        if sc != tc:
+            grave = {sc, tc} == {"negative", "positive"}
+            mism.append((grave, text_preds[i][1], i, s, tc))
+    mism.sort(reverse=True)                               # сначала грубые, потом самые уверенные
+    return {
+        "with_stars": len(valid),
+        "avg_stars": round(sum(s for _, s in valid) / len(valid), 2),
+        "mismatch": len(mism),
+        "mismatch_percent": round(100 * len(mism) / len(valid), 1),
+        "fusion_used": fusion_used,
+        "changed_by_stars": sum(1 for a, b in zip(text_preds, final_preds) if a[0] != b[0]) if fusion_used else 0,
+        "mismatch_examples": [{"text": texts[i][:120], "stars": s, "text_class": tc}
+                              for _, _, i, s, tc in mism[:3]],
+    }
+
+
+def analyze(texts: list[str], preds: list[tuple[str, float]] | None = None, ratings=None) -> dict:
+    """ratings - необязательный список звёзд (1..5, None если нет) той же длины, что texts."""
     if not texts:
         raise ValueError("Нет отзывов для анализа")
+    if ratings is not None and len(ratings) != len(texts):
+        raise ValueError("Количество оценок не совпадает с количеством отзывов")
+    fusion_used = False
     if preds is None:
-        from ml.sentiment import predict_batch
-        preds = predict_batch(texts)
+        from ml.sentiment import predict_proba_batch, probs_to_preds
+        from ml.fusion import fuse, load_fusion
+        probs = predict_proba_batch(texts)
+        text_preds = probs_to_preds(probs)                # только по тексту
+        fusion = load_fusion() if ratings is not None else None
+        if fusion:
+            preds, fusion_used = probs_to_preds(fuse(probs, ratings, fusion)), True
+        else:
+            preds = text_preds
+    else:
+        text_preds = preds
+    stars = _stars_info(texts, ratings, text_preds, preds, fusion_used) if ratings is not None else None
 
     labels = [p[0] for p in preds]
     confs = [p[1] for p in preds]
@@ -188,6 +253,7 @@ def analyze(texts: list[str], preds: list[tuple[str, float]] | None = None) -> d
         "phrases": {l: top_phrases(by_label[l]) for l in ("positive", "negative")},
         "frequent_comments": frequent_comments(texts),
         "negative_examples": [t[:150] for _, t in neg_examples],
+        "stars": stars,
     }
 
 
@@ -198,6 +264,16 @@ def format_report(r: dict) -> str:
         lines.append(f"{'🟢🟡🔴'[ORDER.index(l)]} {TITLES[l].capitalize()}: {r['counts'][l]} ({r['percent'][l]}%)")
     ratio = r["pos_neg_ratio"]
     lines.append(f"\n⚖️ Позитивных к негативным: {f'{ratio} : 1' if ratio is not None else 'негативных нет'}")
+
+    st = r.get("stars")
+    if st:
+        lines.append(f"\n⭐ Средняя оценка: {st['avg_stars']} (по {st['with_stars']} отзывам со звёздами)")
+        lines.append(f"⚠️ Звёзды и текст расходятся: {st['mismatch']} отзывов ({st['mismatch_percent']}%)")
+        if st["fusion_used"]:
+            lines.append(f"🔀 Звёзды изменили итоговую тональность у {st['changed_by_stars']} отзывов")
+        names = {"negative": "негативный", "neutral": "нейтральный", "positive": "позитивный"}
+        for ex in st["mismatch_examples"]:
+            lines.append(f"• {ex['stars']}★, но текст {names[ex['text_class']]}: «{ex['text']}»")
 
     def block(title, items, suffix):
         if items:
